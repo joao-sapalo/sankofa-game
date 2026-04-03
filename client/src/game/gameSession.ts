@@ -1,9 +1,11 @@
 import * as THREE from 'three';
 import { KINGDOMS, LEVEL_TITLES, MAX_CD, SKILLS } from './constants';
 import { GameAudio } from './audio';
-import { buildEnemy, buildPlayer, buildRemotePlayer, type Collider } from './entities';
+import { Player } from './components/Player';
+import { createEnemy, type EnemyBase } from './components/enemies';
 import { MultiplayerClient } from './net';
 import { buildWorld } from './world';
+import { TweenAnimator } from './animation/TweenAnimator';
 
 type Particle = {
   mesh: THREE.Mesh;
@@ -23,44 +25,15 @@ type Projectile = {
   color: number;
 };
 
-type Enemy = {
-  mesh: THREE.Group;
-  type: number;
-  hp: number;
-  maxHp: number;
-  speed: number;
-  dmg: number;
-  reward: number;
-  range: number;
-  ranged: boolean;
-  atkCd: number;
-  projTimer: number;
-  projCd: number;
-};
-
 type GameState = {
-  hp: number;
-  maxHp: number;
-  sp: number;
-  maxSp: number;
   xp: number;
   xpNext: number;
   level: number;
   score: number;
   wave: number;
   killed: number;
-  cd: number[];
   running: boolean;
   gameOver: boolean;
-  iframes: number;
-  shielded: boolean;
-  shieldHp: number;
-  combo: number;
-  comboCd: number;
-  attackAnim: number;
-  walkCycle: number;
-  velX: number;
-  velZ: number;
 };
 
 const W = () => window.innerWidth;
@@ -106,13 +79,14 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
   scene.add(new THREE.HemisphereLight(0xff8030, 0x2a1408, 0.5));
 
   const world = buildWorld(scene);
-  const colliders: Collider[] = world.colliders;
+  const colliders = world.colliders;
   const { shrine, shrineLight, shrineOrb, fires } = world;
 
   const particles: Particle[] = [];
   const projectiles: Projectile[] = [];
-  const enemies: Enemy[] = [];
+  const enemies: EnemyBase[] = [];
   const remotePlayers = new Map<string, THREE.Group>();
+  const tweenAnimator = new TweenAnimator();
 
   function spawnParticles(pos: THREE.Vector3, color: number, count = 8, speed = 5, life = 0.8) {
     for (let i = 0; i < count; i++) {
@@ -171,8 +145,9 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
     });
   }
 
-  const player = buildPlayer();
-  scene.add(player);
+  const player = new Player();
+  console.log('[GameSession] Player created, mesh children:', player.mesh.children.length);
+  scene.add(player.mesh);
 
   let state: GameState = createInitialState();
   const keys: Record<string, boolean> = {};
@@ -228,28 +203,29 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
   }
 
   function updateHUD() {
-    el('hp-fill').style.width = `${(state.hp / state.maxHp) * 100}%`;
-    el('hp-val').textContent = String(Math.ceil(state.hp));
-    el('sp-fill').style.width = `${(state.sp / state.maxSp) * 100}%`;
-    el('sp-val').textContent = String(Math.ceil(state.sp));
-    const xpPct = (state.xp / state.xpNext) * 100;
+    el('hp-fill').style.width = `${(player.state.hp / player.state.maxHp) * 100}%`;
+    el('hp-val').textContent = String(Math.ceil(player.state.hp));
+    el('sp-fill').style.width = `${(player.state.sp / player.state.maxSp) * 100}%`;
+    el('sp-val').textContent = String(Math.ceil(player.state.sp));
+    const xpPct = (player.state.xp / player.state.xpNext) * 100;
     el('xp-fill').style.width = `${xpPct}%`;
-    el('xp-val').textContent = String(state.xp);
-    el('level-badge').textContent = `NÍVEL ${state.level} — ${LEVEL_TITLES[Math.min(state.level - 1, 4)]}`;
+    el('xp-val').textContent = String(player.state.xp);
+    el('level-badge').textContent = `NÍVEL ${player.state.level} — ${LEVEL_TITLES[Math.min(player.state.level - 1, 4)]}`;
 
-    state.cd.forEach((c, i) => {
+    for (let i = 0; i < 6; i++) {
+      const cd = player.getCooldown(i);
       const sk = el(`sk${i}`);
-      const cd = el(`cd${i}`);
+      const cdEl = el(`cd${i}`);
       const maxCd = MAX_CD[i];
-      const pct = Math.min(1, c / maxCd) * 100;
-      cd.style.height = `${pct}%`;
-      sk.classList.toggle('on-cd', c > 0);
-      sk.classList.toggle('ready', c <= 0);
-    });
+      const pct = Math.min(1, cd / maxCd) * 100;
+      cdEl.style.height = `${pct}%`;
+      sk.classList.toggle('on-cd', cd > 0);
+      sk.classList.toggle('ready', cd <= 0);
+    }
 
     const comboEl = el('combo');
-    if (state.combo > 1) {
-      comboEl.textContent = `COMBO x${state.combo}`;
+    if (player.state.combo > 1) {
+      comboEl.textContent = `COMBO x${player.state.combo}`;
       comboEl.style.opacity = '1';
     } else comboEl.style.opacity = '0';
   }
@@ -285,16 +261,16 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
 
     ctx.fillStyle = '#f0d080';
     ctx.beginPath();
-    ctx.arc(cx + player.position.x * scale, cy + player.position.z * scale, 3.5, 0, Math.PI * 2);
+    ctx.arc(cx + player.mesh.position.x * scale, cy + player.mesh.position.z * scale, 3.5, 0, Math.PI * 2);
     ctx.fill();
 
-    const fwdX = -Math.sin(player.rotation.y) * 6;
-    const fwdZ = -Math.cos(player.rotation.y) * 6;
+    const fwdX = -Math.sin(player.mesh.rotation.y) * 6;
+    const fwdZ = -Math.cos(player.mesh.rotation.y) * 6;
     ctx.strokeStyle = '#f0d080';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(cx + player.position.x * scale, cy + player.position.z * scale);
-    ctx.lineTo(cx + player.position.x * scale + fwdX, cy + player.position.z * scale + fwdZ);
+    ctx.moveTo(cx + player.mesh.position.x * scale, cy + player.mesh.position.z * scale);
+    ctx.lineTo(cx + player.mesh.position.x * scale + fwdX, cy + player.mesh.position.z * scale + fwdZ);
     ctx.stroke();
 
     remotePlayers.forEach((rp) => {
@@ -318,58 +294,12 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
     return false;
   }
 
-  function animateCharacter(
-    g: THREE.Group,
-    walkCycle: number,
-    isMoving: boolean,
-    attackAnim: number,
-  ) {
-    const t = walkCycle;
-    const ud = g.userData as {
-      legL?: THREE.Mesh;
-      legR?: THREE.Mesh;
-      armL?: THREE.Mesh;
-      armR?: THREE.Mesh;
-      spear?: THREE.Mesh;
-    };
-    if (ud.legL && ud.legR) {
-      ud.legL.rotation.x = isMoving ? Math.sin(t * Math.PI * 2) * 0.45 : 0;
-      ud.legR.rotation.x = isMoving ? Math.sin(t * Math.PI * 2 + Math.PI) * 0.45 : 0;
-      if (ud.armL) ud.armL.rotation.x = isMoving ? Math.sin(t * Math.PI * 2 + Math.PI) * 0.3 : 0;
-      if (ud.armR) ud.armR.rotation.x = isMoving ? Math.sin(t * Math.PI * 2) * 0.3 : 0;
-    }
-    if (attackAnim > 0 && ud.spear) {
-      ud.spear.rotation.x = Math.sin(attackAnim * Math.PI * 4) * 0.8;
-      if (ud.armR) ud.armR.rotation.x = Math.sin(attackAnim * Math.PI * 2) * -0.8;
-    }
-    if (!isMoving) g.position.y = Math.sin(Date.now() * 0.002) * 0.04;
-  }
-
-  function spawnEnemy(type: number, x: number, z: number) {
-    const configs = [
-      { hp: 45, speed: 2.4, dmg: 9, reward: 12, range: 2.2, ranged: false, projCd: 0 },
-      { hp: 28, speed: 1.8, dmg: 7, reward: 16, range: 14, ranged: true, projCd: 2.8 },
-      { hp: 22, speed: 1.5, dmg: 14, reward: 22, range: 12, ranged: true, projCd: 3.2 },
-      { hp: 90, speed: 2.0, dmg: 16, reward: 40, range: 2.5, ranged: false, projCd: 0 },
-    ];
-    const cfg = configs[Math.min(type, configs.length - 1)]!;
-    const mesh = buildEnemy(type);
-    mesh.position.set(x, 0, z);
-    scene.add(mesh);
-    enemies.push({
-      mesh,
-      type,
-      hp: cfg.hp,
-      maxHp: cfg.hp,
-      speed: cfg.speed,
-      dmg: cfg.dmg,
-      reward: cfg.reward,
-      range: cfg.range,
-      ranged: cfg.ranged,
-      atkCd: 0,
-      projTimer: Math.random() * 2,
-      projCd: cfg.projCd,
-    });
+  function spawnEnemyType(type: number, x: number, z: number) {
+    const types: ('warrior' | 'archer' | 'mage' | 'boss')[] = ['warrior', 'archer', 'mage', 'boss'];
+    const enemy = createEnemy(types[type] || 'warrior');
+    enemy.setPosition(new THREE.Vector3(x, 0, z));
+    scene.add(enemy.mesh);
+    enemies.push(enemy);
   }
 
   function spawnWave(wave: number) {
@@ -386,27 +316,24 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
       if (wave > 1 && Math.random() < 0.3) type = 1;
       if (wave > 2 && Math.random() < 0.25) type = 2;
       if (wave > 3 && i === 0) type = 3;
-      spawnEnemy(type, x, z);
+      spawnEnemyType(type, x, z);
     }
     if (wave > 1) showNarration(`Os guerreiros do Reino ${k} avançam!\nPrepare-se, herdeiro!`);
   }
 
-  function damageEnemy(e: Enemy, dmg: number) {
-    e.hp -= dmg;
-    const r = Math.max(0, e.hp / e.maxHp);
-    const hpFg = e.mesh.userData.hpFg as THREE.Mesh;
-    hpFg.scale.x = r;
-    hpFg.position.x = -0.5 * (1 - r);
-    showDmgNumber(e.mesh.position.clone().add(new THREE.Vector3(0, 2.5, 0)), dmg, '#ff6020');
+  function damageEnemy(e: EnemyBase, dmg: number) {
+    e.takeDamage(dmg);
+    showDmgNumber(e.getPosition().clone().add(new THREE.Vector3(0, 2.5, 0)), dmg, '#ff6020');
+    e.updateHPBar();
 
-    if (e.hp <= 0) {
-      spawnParticles(e.mesh.position.clone().add(new THREE.Vector3(0, 1, 0)), 0xff2010, 12, 6, 0.8);
+    if (e.isDead()) {
+      spawnParticles(e.getPosition().clone().add(new THREE.Vector3(0, 1, 0)), 0xff2010, 12, 6, 0.8);
       scene.remove(e.mesh);
       enemies.splice(enemies.indexOf(e), 1);
-      state.score += e.reward;
+      state.score += e.config.reward;
       state.killed++;
-      state.sp = Math.min(state.maxSp, state.sp + 10);
-      gainXP(e.reward * 2);
+      player.restoreSP(10);
+      player.gainXP(e.config.reward * 2);
       el('score-txt').textContent = `Pontuação: ${state.score}`;
       updateHUD();
       if (enemies.length === 0 && waveTimer <= 0) {
@@ -419,133 +346,79 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
   }
 
   function damagePlayer(dmg: number) {
-    if (state.iframes > 0) return;
-    if (state.shielded) {
-      state.shieldHp -= dmg;
-      showDmgNumber(player.position.clone().add(new THREE.Vector3(0, 2.5, 0)), dmg, '#4080ff');
-      if (state.shieldHp <= 0) {
-        state.shielded = false;
-        const auraBr = player.userData.aura as THREE.Mesh;
-        (auraBr.material as THREE.MeshBasicMaterial).opacity = 0;
-        showNarration('Escudo quebrado!', 1500);
-        audio.playShieldBreak();
-      }
-      return;
+    const actualDmg = player.takeDamage(dmg);
+    if (actualDmg === 0) return;
+
+    showDmgNumber(player.getPosition().clone().add(new THREE.Vector3(0, 2.5, 0)), actualDmg, '#ff3030');
+    
+    if (player.isInvincible()) {
+      tweenAnimator.hitFlash(player.mesh, 0.5, new THREE.Color(0xff0000), 0.5);
     }
-    audio.playHitPlayer();
-    state.hp = Math.max(0, state.hp - dmg);
-    state.iframes = 0.35;
-    spawnParticles(player.position.clone().add(new THREE.Vector3(0, 1, 0)), 0xff2020, 5, 4, 0.5);
-    showDmgNumber(player.position.clone().add(new THREE.Vector3(0, 2.5, 0)), dmg, '#ff3030');
 
-    player.traverse((c) => {
-      if (!(c instanceof THREE.Mesh)) return;
-      const mats = Array.isArray(c.material) ? c.material : [c.material];
-      for (const mat of mats) {
-        if ('emissive' in mat && mat.emissive instanceof THREE.Color) mat.emissive.set(0x400000);
-      }
-    });
-    window.setTimeout(() => {
-      player.traverse((c) => {
-        if (!(c instanceof THREE.Mesh)) return;
-        const mats = Array.isArray(c.material) ? c.material : [c.material];
-        for (const mat of mats) {
-          if ('emissive' in mat && mat.emissive instanceof THREE.Color) mat.emissive.set(0x000000);
-        }
-      });
-    }, 150);
-
-    if (state.hp <= 0) endGame();
+    if (player.state.hp <= 0) endGame();
     updateHUD();
-  }
-
-  function gainXP(amount: number) {
-    state.xp += amount;
-    if (state.xp >= state.xpNext) {
-      state.xp -= state.xpNext;
-      state.xpNext = Math.floor(state.xpNext * 1.5);
-      state.level = Math.min(state.level + 1, 5);
-      state.maxHp += 20;
-      state.hp = Math.min(state.maxHp, state.hp + 30);
-      state.maxSp += 10;
-      state.sp = Math.min(state.maxSp, state.sp + 20);
-      audio.playLevelUp();
-      showNarration(
-        `✦ NÍVEL ${state.level} — ${LEVEL_TITLES[state.level - 1]}!\nVida e Espírito aumentados!`,
-        3000,
-      );
-    }
   }
 
   function useSkill(idx: number) {
     if (!state.running || state.gameOver) return;
-    if (state.cd[idx] > 0) {
+    
+    const spCosts = [0, 15, 35, 0, 25, 0];
+    const spCost = spCosts[idx] || 0;
+    
+    if (spCost > 0 && player.state.sp < spCost) {
+      showNarration('Espírito insuficiente!', 1200);
+      return;
+    }
+
+    const result = player.useSkill(idx);
+    if (!result.success) {
       showNarration('Habilidade em recarga...', 1000);
       return;
     }
 
-    const fwd = new THREE.Vector3(-Math.sin(player.rotation.y), 0, -Math.cos(player.rotation.y));
-    const origin = player.position.clone().add(new THREE.Vector3(0, 1.3, 0));
+    if (spCost > 0) {
+      player.restoreSP(-spCost);
+    }
+
+    const fwd = player.getForward();
+    const origin = player.getPosition().clone().add(new THREE.Vector3(0, 1.3, 0));
 
     switch (idx) {
       case SKILLS.MELEE: {
         audio.playMelee();
-        const dmg = 20 + state.combo * 6;
+        const dmg = player.getComboDamage();
         let hit = false;
         enemies.forEach((e) => {
-          if (player.position.distanceTo(e.mesh.position) < 2.8) {
+          if (player.getPosition().distanceTo(e.getPosition()) < 2.8) {
             damageEnemy(e, dmg);
-            const knockDir = e.mesh.position.clone().sub(player.position).normalize().multiplyScalar(2);
+            const knockDir = e.getPosition().clone().sub(player.getPosition()).normalize().multiplyScalar(2);
             e.mesh.position.addScaledVector(knockDir, 1);
-            spawnParticles(e.mesh.position.clone().add(new THREE.Vector3(0, 1, 0)), 0xff4010, 7, 6, 0.6);
+            spawnParticles(e.getPosition().clone().add(new THREE.Vector3(0, 1, 0)), 0xff4010, 7, 6, 0.6);
             hit = true;
           }
         });
         if (hit) {
-          state.combo = Math.min(state.combo + 1, 8);
-          state.comboCd = 2.5;
-        } else state.combo = 0;
-        state.attackAnim = 0.3;
-        const glow = player.userData.glow as THREE.PointLight;
-        glow.intensity = 2;
-        window.setTimeout(() => {
-          glow.intensity = 0;
-        }, 150);
-        state.cd[idx] = MAX_CD[idx];
+          player.addCombo();
+        } else {
+          player.resetCombo();
+        }
         break;
       }
       case SKILLS.FIRE: {
-        if (state.sp < 15) {
-          showNarration('Espírito insuficiente!', 1200);
-          return;
-        }
-        state.sp -= 15;
         audio.playFire();
         spawnProjectile(origin, fwd, 0xff5010, 28, false, 20, 0.2);
         spawnParticles(origin, 0xff7020, 6, 4, 0.5);
-        state.cd[idx] = MAX_CD[idx];
         break;
       }
       case SKILLS.ANCESTRAL: {
-        if (state.sp < 35) {
-          showNarration('Espírito insuficiente!', 1200);
-          return;
-        }
-        state.sp -= 35;
         audio.playAncestral();
         for (let a = 0; a < 8; a++) {
           const d = new THREE.Vector3(Math.cos((a * Math.PI) / 4), 0, Math.sin((a * Math.PI) / 4));
           spawnProjectile(origin.clone(), d, 0x6080ff, 22, false, 16, 0.22);
         }
         spawnParticles(origin, 0x8090ff, 20, 6, 1);
-        spawnRing(player.position.clone(), 0x4060ff, 2.5);
-        const glow = player.userData.glow as THREE.PointLight;
-        glow.intensity = 5;
-        window.setTimeout(() => {
-          glow.intensity = 0;
-        }, 600);
+        spawnRing(player.getPosition(), 0x4060ff, 2.5);
         showNarration('✨ Poder dos Ancestrais liberado!', 2000);
-        state.cd[idx] = MAX_CD[idx];
         break;
       }
       case SKILLS.DASH: {
@@ -553,58 +426,38 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
         const dashDir = fwd.clone();
         if (keys['s'] || keys['ArrowDown']) dashDir.negate();
         else if (keys['a'] || keys['ArrowLeft'])
-          dashDir.set(-Math.cos(player.rotation.y), 0, Math.sin(player.rotation.y));
+          dashDir.set(-Math.cos(player.getRotation()), 0, Math.sin(player.getRotation()));
         else if (keys['d'] || keys['ArrowRight'])
-          dashDir.set(Math.cos(player.rotation.y), 0, -Math.sin(player.rotation.y));
+          dashDir.set(Math.cos(player.getRotation()), 0, -Math.sin(player.getRotation()));
         for (let t = 0; t < 3; t++) {
-          const pos = player.position.clone().sub(dashDir.clone().multiplyScalar(t * 1.2));
+          const pos = player.getPosition().clone().sub(dashDir.clone().multiplyScalar(t * 1.2));
           spawnParticles(pos.add(new THREE.Vector3(0, 1, 0)), 0xd0a020, 3, 1, 0.4);
         }
-        player.position.addScaledVector(dashDir, 5);
-        state.iframes = 0.55;
-        state.cd[idx] = MAX_CD[idx];
+        player.mesh.position.addScaledVector(dashDir, 5);
         break;
       }
       case SKILLS.WHIRLWIND: {
-        if (state.sp < 25) {
-          showNarration('Espírito insuficiente!', 1200);
-          return;
-        }
-        state.sp -= 25;
         audio.playWhirlwind();
         let hitCount = 0;
         enemies.forEach((e) => {
-          if (player.position.distanceTo(e.mesh.position) < 4) {
-            damageEnemy(e, 30 + state.level * 5);
-            spawnParticles(e.mesh.position.clone().add(new THREE.Vector3(0, 1, 0)), 0xffa020, 6, 5, 0.6);
+          if (player.getPosition().distanceTo(e.getPosition()) < 4) {
+            damageEnemy(e, 30 + player.state.level * 5);
+            spawnParticles(e.getPosition().clone().add(new THREE.Vector3(0, 1, 0)), 0xffa020, 6, 5, 0.6);
             hitCount++;
           }
         });
-        spawnRing(player.position.clone(), 0xffa020, 3.5);
-        spawnParticles(player.position.clone().add(new THREE.Vector3(0, 1, 0)), 0xffc040, 16, 7, 0.8);
+        spawnRing(player.getPosition(), 0xffa020, 3.5);
+        spawnParticles(player.getPosition().clone().add(new THREE.Vector3(0, 1, 0)), 0xffc040, 16, 7, 0.8);
         if (hitCount > 0)
           showNarration(`Turbilhão! ${hitCount} inimigo${hitCount > 1 ? 's' : ''} atingido${hitCount > 1 ? 's' : ''}!`, 1500);
-        state.cd[idx] = MAX_CD[idx];
         break;
       }
       case SKILLS.SHIELD: {
         audio.playShield();
-        state.shielded = true;
-        state.shieldHp = 60 + state.level * 10;
-        const aura = player.userData.aura as THREE.Mesh;
-        const auraMat = aura.material as THREE.MeshBasicMaterial;
-        auraMat.opacity = 0.35;
-        auraMat.color.set(0x4080ff);
+        player.activateShield();
         showNarration('🛡️ Escudo Ancestral ativado!', 2000);
-        window.setTimeout(() => {
-          state.shielded = false;
-          auraMat.opacity = 0;
-        }, 8000);
-        state.cd[idx] = MAX_CD[idx];
         break;
       }
-      default:
-        break;
     }
     updateHUD();
   }
@@ -612,7 +465,7 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
   function endGame() {
     state.gameOver = true;
     el('gameover').style.display = 'flex';
-    el('gameover-stats').innerHTML = `Fase ${state.wave} &nbsp;·&nbsp; Nível ${state.level}<br>Inimigos derrotados: ${state.killed}<br>Pontuação: ${state.score}`;
+    el('gameover-stats').innerHTML = `Fase ${state.wave} &nbsp;·&nbsp; Nível ${player.state.level}<br>Inimigos derrotados: ${state.killed}<br>Pontuação: ${state.score}`;
   }
 
   function startGame() {
@@ -622,8 +475,7 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
     el('victory').style.display = 'none';
 
     state = createInitialState();
-    player.position.set(0, 0, 0);
-    player.rotation.y = 0;
+    player.reset();
     enemies.forEach((e) => scene.remove(e.mesh));
     enemies.length = 0;
     projectiles.forEach((p) => scene.remove(p.mesh));
@@ -632,8 +484,6 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
     particles.length = 0;
     waveTimer = 0;
     shrine.position.set(0, 0, -22);
-    const auraMesh = player.userData.aura as THREE.Mesh;
-    (auraMesh.material as THREE.MeshBasicMaterial).opacity = 0;
     el('score-txt').textContent = 'Pontuação: 0';
     updateHUD();
     showNarration('Kofi desperta. Os reinos aguardam seu destino...', 4000);
@@ -680,7 +530,7 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
           g.rotation.y = p.rotY;
         },
       );
-      net.connect(player.position, player.rotation.y);
+      net.connect(player.getPosition(), player.getRotation());
     } else {
       net?.close();
       net = null;
@@ -690,8 +540,8 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
   function nextWave() {
     el('victory').style.display = 'none';
     state.wave++;
-    state.hp = Math.min(state.maxHp, state.hp + 30);
-    state.sp = Math.min(state.maxSp, state.sp + 20);
+    player.heal(30);
+    player.restoreSP(20);
     spawnWave(state.wave);
     updateHUD();
   }
@@ -725,44 +575,27 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
       moveDir.z -= sinY;
     }
 
-    const isMoving = moveDir.length() > 0;
-    if (isMoving) {
-      moveDir.normalize();
-      state.velX += (moveDir.x * 5 - state.velX) * 0.25;
-      state.velZ += (moveDir.z * 5 - state.velZ) * 0.25;
-      player.rotation.y = Math.atan2(moveDir.x, moveDir.z) + Math.PI;
-      state.walkCycle += dt * 2.5;
-    } else {
-      state.velX *= 0.8;
-      state.velZ *= 0.8;
-    }
+    const playerMove = player.move(moveDir, dt);
 
-    const nx = player.position.x + state.velX * dt;
-    const nz = player.position.z + state.velZ * dt;
-    if (!checkColliders(nx, player.position.z)) player.position.x = Math.max(-45, Math.min(45, nx));
-    if (!checkColliders(player.position.x, nz)) player.position.z = Math.max(-45, Math.min(45, nz));
+    const nx = player.mesh.position.x + (playerMove?.x ?? 0);
+    const nz = player.mesh.position.z + (playerMove?.z ?? 0);
+    if (!checkColliders(nx, player.mesh.position.z)) player.mesh.position.x = Math.max(-45, Math.min(45, nx));
+    if (!checkColliders(player.mesh.position.x, nz)) player.mesh.position.z = Math.max(-45, Math.min(45, nz));
 
-    animateCharacter(player, state.walkCycle, isMoving, state.attackAnim);
-    if (state.attackAnim > 0) state.attackAnim = Math.max(0, state.attackAnim - dt * 2);
+    player.update(dt);
 
     const idealPos = new THREE.Vector3(
-      player.position.x + Math.sin(camYaw) * camOffset.z,
-      player.position.y + camOffset.y,
-      player.position.z + Math.cos(camYaw) * camOffset.z,
+      player.mesh.position.x + Math.sin(camYaw) * camOffset.z,
+      player.mesh.position.y + camOffset.y,
+      player.mesh.position.z + Math.cos(camYaw) * camOffset.z,
     );
     camera.position.lerp(idealPos, 0.09);
-    camTarget.lerp(new THREE.Vector3(player.position.x, player.position.y + 1.5, player.position.z), 0.12);
+    camTarget.lerp(new THREE.Vector3(player.mesh.position.x, player.mesh.position.y + 1.5, player.mesh.position.z), 0.12);
     camera.lookAt(camTarget);
 
-    state.cd = state.cd.map((c) => Math.max(0, c - dt));
-    if (state.iframes > 0) state.iframes -= dt;
-    if (state.comboCd > 0) {
-      state.comboCd -= dt;
-      if (state.comboCd <= 0) state.combo = 0;
-    }
-    state.sp = Math.min(state.maxSp, state.sp + 4 * dt);
+    player.state.sp = Math.min(player.state.maxSp, player.state.sp + 4 * dt);
 
-    if (net) net.sendState(player.position, player.rotation.y, dt);
+    if (net) net.sendState(player.getPosition(), player.getRotation(), dt);
 
     const t = Date.now() * 0.003;
     fires.forEach((f, i) => {
@@ -783,37 +616,20 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
     }
 
     enemies.forEach((e) => {
-      const d = player.position.distanceTo(e.mesh.position);
-      const dir = player.position.clone().sub(e.mesh.position).normalize();
+      e.update(dt, player.getPosition());
 
-      e.mesh.rotation.y = Math.atan2(dir.x, dir.z) + Math.PI;
-
-      const stopDist = e.ranged ? Math.min(e.range, 10) : e.range - 0.5;
-      if (d > stopDist + 0.5) {
-        const nx2 = e.mesh.position.x + dir.x * e.speed * dt;
-        const nz2 = e.mesh.position.z + dir.z * e.speed * dt;
-        if (!checkColliders(nx2, e.mesh.position.z, 0.4)) e.mesh.position.x = nx2;
-        if (!checkColliders(e.mesh.position.x, nz2, 0.4)) e.mesh.position.z = nz2;
+      if (e.shouldAttack()) {
+        const dmg = e.getAttackDamage() * (1 + state.wave * 0.05);
+        damagePlayer(dmg);
+        e.performAttack();
       }
 
-      const eMov = d > stopDist;
-      animateCharacter(e.mesh, Date.now() * 0.003 + e.mesh.position.x, eMov, 0);
-
-      e.atkCd -= dt;
-      if (!e.ranged && d < e.range && e.atkCd <= 0) {
-        damagePlayer(e.dmg * (1 + state.wave * 0.05));
-        e.atkCd = 1.6;
-      }
-
-      if (e.ranged) {
-        e.projTimer -= dt;
-        if (d < e.range && e.projTimer <= 0) {
-          const projOrigin = e.mesh.position.clone().add(new THREE.Vector3(0, 1.3, 0));
-          const projColor = e.type === 1 ? 0x4090e0 : 0xb040ff;
-          const projDmg = e.dmg * (0.7 + state.wave * 0.08);
-          spawnProjectile(projOrigin, dir, projColor, projDmg, true, 12, 0.18);
-          e.projTimer = e.projCd;
-        }
+      if (e.shouldRangedAttack()) {
+        const projOrigin = e.getPosition().clone().add(new THREE.Vector3(0, 1.3, 0));
+        const dir = player.getPosition().clone().sub(e.getPosition()).normalize();
+        const projDmg = e.getAttackDamage() * (0.7 + state.wave * 0.08);
+        spawnProjectile(projOrigin, dir, e.getProjectileColor(), projDmg, true, 12, 0.18);
+        e.performRangedAttack();
       }
     });
 
@@ -828,7 +644,7 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
       }
 
       if (p.fromEnemy) {
-        if (p.mesh.position.distanceTo(player.position) < 0.9) {
+        if (p.mesh.position.distanceTo(player.mesh.position) < 0.9) {
           damagePlayer(p.dmg);
           spawnParticles(p.mesh.position.clone(), p.color, 6, 4, 0.5);
           scene.remove(p.mesh);
@@ -868,13 +684,13 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
       }
     }
 
-    if (player.position.distanceTo(shrine.position) < 3 && enemies.length === 0 && waveTimer <= 0) {
-      state.sp = state.maxSp;
-      state.hp = Math.min(state.maxHp, state.hp + 40);
-      gainXP(50);
+    if (player.getPosition().distanceTo(shrine.position) < 3 && enemies.length === 0 && waveTimer <= 0) {
+      player.restoreSP(player.state.maxSp);
+      player.heal(40);
+      player.gainXP(50);
       shrine.position.x = (Math.random() - 0.5) * 20;
       shrine.position.z = -(22 + state.wave * 5);
-      spawnRing(player.position.clone(), 0xffd060, 3);
+      spawnRing(player.getPosition(), 0xffd060, 3);
       showNarration('🌟 Os ancestrais abençoam Kofi!\nVida e Espírito restaurados!', 3000);
       updateHUD();
     }
@@ -885,18 +701,12 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
   }
 
   const keyMap: Record<string, number> = {
-    z: 0,
-    Z: 0,
-    x: 1,
-    X: 1,
-    c: 2,
-    C: 2,
-    v: 3,
-    V: 3,
-    b: 4,
-    B: 4,
-    n: 5,
-    N: 5,
+    z: 0, Z: 0,
+    x: 1, X: 1,
+    c: 2, C: 2,
+    v: 3, V: 3,
+    b: 4, B: 4,
+    n: 5, N: 5,
   };
 
   function onKeyDown(e: KeyboardEvent) {
@@ -914,6 +724,48 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
     renderer.setSize(W(), H());
     camera.aspect = W() / H();
     camera.updateProjectionMatrix();
+  }
+
+  function buildRemotePlayer(name: string): THREE.Group {
+    const g = new THREE.Group();
+    const skinColor = 0x3a1a08;
+    const armorColor = 0x8a1010;
+    const armorTrimColor = 0xc09020;
+
+    const legMat = new THREE.MeshLambertMaterial({ color: 0x2a1006 });
+    const legL = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.1, 0.7, 7), legMat);
+    legL.position.set(-0.17, 0.4, 0);
+    g.add(legL);
+    const legR = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.1, 0.7, 7), legMat);
+    legR.position.set(0.17, 0.4, 0);
+    g.add(legR);
+
+    const torsoMat = new THREE.MeshLambertMaterial({ color: armorColor });
+    const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.24, 0.8, 9), torsoMat);
+    torso.position.y = 0.95;
+    g.add(torso);
+
+    const plateMat = new THREE.MeshLambertMaterial({ color: armorTrimColor });
+    const plate = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.4, 0.05), plateMat);
+    plate.position.set(0, 0.97, 0.27);
+    g.add(plate);
+
+    const headMat = new THREE.MeshLambertMaterial({ color: skinColor });
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.26, 10, 8), headMat);
+    head.position.y = 1.73;
+    g.add(head);
+
+    const headdressMat = new THREE.MeshLambertMaterial({ color: 0xd09020 });
+    const hd = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.4, 6), headdressMat);
+    hd.position.set(0, 2.05, 0);
+    g.add(hd);
+
+    const rim = new THREE.PointLight(0x40c0ff, 0.8, 6);
+    rim.position.y = 1.4;
+    g.add(rim);
+
+    g.userData.remoteName = name;
+    return g;
   }
 
   function wireUi() {
@@ -960,27 +812,13 @@ export function createGameSession(canvas: HTMLCanvasElement): { destroy: () => v
 
 function createInitialState(): GameState {
   return {
-    hp: 100,
-    maxHp: 100,
-    sp: 80,
-    maxSp: 100,
     xp: 0,
     xpNext: 100,
     level: 1,
     score: 0,
     wave: 1,
     killed: 0,
-    cd: [0, 0, 0, 0, 0, 0],
     running: true,
     gameOver: false,
-    iframes: 0,
-    shielded: false,
-    shieldHp: 0,
-    combo: 0,
-    comboCd: 0,
-    attackAnim: 0,
-    walkCycle: 0,
-    velX: 0,
-    velZ: 0,
   };
 }
